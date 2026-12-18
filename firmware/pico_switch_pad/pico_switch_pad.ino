@@ -620,6 +620,7 @@ bool startWifiFromConfig() {
 
   gWifiEnabled = true;   // the supervisor takes care of reconnecting after a drop
   wifiStarted  = false;
+  gWifiOfflineSince = 0;   // ns2: a fresh connect gets the full 120s
 
   WiFi.mode(WIFI_STA);
   // CYW43's power saving (PM2) produces latency spikes on the order of 100ms by itself.
@@ -816,6 +817,10 @@ void handleConfigCommand(const String &line) {
 
   // ns2: serial-only test hook for the hardware watchdog
   if (line == "DEBUG HANG") {
+    if (gActiveTransport != "wifi") {   // the watchdog runs only on the Wi-Fi path
+      Serial.println("[DEBUG] hang ignored (watchdog off)");
+      return;
+    }
     Serial.println("[DEBUG] hang (watchdog should reboot)");
     Serial.flush();
     while (true) { }
@@ -1827,6 +1832,7 @@ void handleCommand(const String& rawLine, Print *client) {
 //   When the link drops, tear the server down and retry the connection every 10 seconds
 // ==============================
 uint8_t  gWifiDownTicks   = 0;   // consecutive seconds the link has not been UP
+uint8_t  gWifiUpTicks     = 0;   // ns2: consecutive seconds WiFi.status() read CONNECTED
 uint32_t gWifiJoinSince   = 0;   // when JOIN/NOIP (the connect handshake) started
 uint32_t gWifiReportNext  = 0;   // when to print the next status report while disconnected
 
@@ -1907,7 +1913,10 @@ void processWifiSupervisorTask() {
   int st = WiFi.status();
 
   if (st == WL_CONNECTED) {
-    gWifiOfflineSince = 0;
+    // ns2: with a static IP a join still in progress also reads as CONNECTED
+    // (CYW43_LINK_JOIN + localIP set), so only 5 consecutive reads reset the 120s timer
+    if (gWifiUpTicks < 255) gWifiUpTicks++;
+    if (gWifiUpTicks >= 5) gWifiOfflineSince = 0;
     gWifiDownTicks = 0;
     gWifiJoinSince = 0;
     if (!wifiStarted) {
@@ -1924,6 +1933,8 @@ void processWifiSupervisorTask() {
     }
     return;
   }
+
+  gWifiUpTicks = 0;
 
   // ns2: offline for too long -> reboot (recovers from a wedged radio/driver)
   if (gWifiOfflineSince == 0) {
@@ -3577,6 +3588,10 @@ void setup() {
 
   if (gLinkConfig.mode == "wifi") {
     gActiveTransport = "wifi";
+    // ns2: hardware watchdog, only on the Wi-Fi path (bt/dongle paths were not audited
+    // for long waits). Enabled before the first connect so a wedged WiFi.begin() is covered too
+    rp2040.wdt_begin(8000);
+    Serial.println("[WDT] enabled 8000ms");
     if (gLinkConfig.valid) {
       if (!startWifiFromConfig()) {
         Serial.println("[WLAN] could not start (check config) -> offline mode");
@@ -3590,12 +3605,6 @@ void setup() {
   } else {
     gActiveTransport = "bt";
     startBleFromConfig();
-  }
-
-  // ns2: hardware watchdog, only on the Wi-Fi path (bt/dongle paths were not audited for long waits)
-  if (gActiveTransport == "wifi") {
-    rp2040.wdt_begin(8000);
-    Serial.println("[WDT] enabled 8000ms");
   }
 }
 
