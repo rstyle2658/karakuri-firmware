@@ -228,6 +228,18 @@ String     gWifiLineBuffer = "";
 uint32_t gLastRxMs      = 0;
 bool     gHbNeutralDone = true;
 bool     gClientAuthed  = false;
+// ns2: a new connection waiting for AUTH while an authenticated one is active (at most one)
+WiFiClient gPendingClient;
+String     gPendingLineBuffer = "";
+uint32_t   gPendingSinceMs    = 0;
+bool       gPendingOpen       = false;
+
+void closePendingClient() {
+  gPendingClient.stop();
+  gPendingClient     = WiFiClient();   // drop our reference (it may be promoted later)
+  gPendingLineBuffer = "";
+  gPendingOpen       = false;
+}
 
 // For the Wi-Fi supervisor task (declared here because startWifiFromConfig touches it too)
 uint32_t gWifiSuperviseNext = 0;
@@ -561,15 +573,13 @@ bool writeFactoryDefaultLinkConfig() {
 void stopWifiServer() {
   Serial.println("[WLAN] stopping radio and TCP server...");
 
-  if (gServer) {
-    gServer->stop();
-    delete gServer;
-    gServer = nullptr;
-  }
+  // ns2: keep the listener (bound to ANY, it survives WIFI_OFF). Re-binding the same port
+  // fails with ERR_USE while a connection we closed first is in TIME_WAIT (lwIP SO_REUSE=0).
 
   if (gCurrentClient) {
     gCurrentClient.stop();
   }
+  if (gPendingOpen) closePendingClient();
   gWifiLineBuffer = "";
 
   WiFi.disconnect(true);
@@ -593,13 +603,14 @@ extern bool gWlanConnecting;
 bool startTcpServer() {
   // Reuse an existing server: an lwIP listener survives a link drop, so it can keep
   // accepting once the link returns.
-  if (gServer) return true;
-
-  gServer = new WiFiServer(gTcpPort);
+  if (!gServer) gServer = new WiFiServer(gTcpPort);
   if (!gServer) return false;
+  if (gServer->status() == LISTEN && gServer->port() == gTcpPort) return true;
 
-  gServer->begin();
-  return true;
+  // ns2: not listening yet, or the port changed. begin() closes the old listener first and
+  // fails silently (bind ERR_USE, e.g. TIME_WAIT on that port), so check the result.
+  gServer->begin(gTcpPort);
+  return gServer->status() == LISTEN;   // false -> the supervisor retries next tick
 }
 
 bool startWifiFromConfig() {
@@ -644,7 +655,7 @@ bool startWifiFromConfig() {
       Serial.print(gTcpPort);
       Serial.println(" (waiting for app)");
     } else {
-      Serial.println("[TCP] server start failed");
+      Serial.println("[TCP] server start failed (port busy?)");
     }
   } else {
     Serial.println("[WLAN] not connected yet -> supervisor will keep retrying");
@@ -784,7 +795,12 @@ void processSerialInput() {
       }
       if (line.length()) {
         Serial.print("[CFG] line: ");
-        Serial.println(line);
+        if (line.startsWith("token=") || line.startsWith("pass=")) {
+          // ns2: never echo secrets
+          Serial.println(line.startsWith("token=") ? "token=********" : "pass=********");
+        } else {
+          Serial.println(line);
+        }
         handleConfigCommand(line);
       }
       serialLine = "";
@@ -1272,9 +1288,14 @@ void handleConfigCommand(const String &line) {
       Serial.print("[CFG] hbms="); Serial.println(incomingCfg.hbMs);
     }
   } else if (line.startsWith("token=")) {
-    incomingCfg.token = line.substring(6);
-    incomingCfg.token.trim();
-    Serial.print("[CFG] token len="); Serial.println(incomingCfg.token.length());
+    String t = line.substring(6);
+    t.trim();
+    if (t.length() > 64) {
+      Serial.println("[CFG] token too long (max 64)");   // keep the previous value
+    } else {
+      incomingCfg.token = t;   // empty = no auth
+      Serial.print("[CFG] token len="); Serial.println(incomingCfg.token.length());
+    }
   } else {
     Serial.print("[CFG] unknown line in CFG mode: ");
     Serial.println(line);
@@ -1928,7 +1949,7 @@ void processWifiSupervisorTask() {
         Serial.print(gTcpPort);
         Serial.println(" (waiting for app)");
       } else {
-        Serial.println("[TCP] server start failed");
+        Serial.println("[TCP] server start failed (port busy?)");
       }
     }
     return;
@@ -1982,6 +2003,7 @@ void processWifiSupervisorTask() {
     if (gCurrentClient) {
       gCurrentClient.stop();
     }
+    if (gPendingOpen) closePendingClient();
     ns2Neutral("wifi link lost");
     gWifiLineBuffer = "";
     wifiStarted     = false;
@@ -2002,6 +2024,51 @@ void processWifiSupervisorTask() {
 // ==============================
 // Wi-Fi task (non-blocking)
 // ==============================
+// ns2: the pending connection's first line must be the right AUTH; then it replaces the
+// authenticated client. Anything else (or 2s of silence) closes only the pending one.
+// Its lines do not count as heartbeat.
+void processPendingClient() {
+  if (!gPendingOpen) return;
+  bool ok = false, decided = false;
+  while (!decided && gPendingClient.available()) {
+    char c = gPendingClient.read();
+    if (c == '\n') {
+      String line = gPendingLineBuffer;
+      gPendingLineBuffer = "";
+      line.trim();
+      if (!line.length()) continue;
+      ok = (line == String("AUTH ") + gLinkConfig.token);
+      decided = true;
+    } else if (c != '\r') {
+      if (gPendingLineBuffer.length() < 256) gPendingLineBuffer += c;
+    }
+  }
+  if (!decided && !gPendingClient.connected()) {   // the peer left without a line
+    closePendingClient();
+    return;
+  }
+  if (!decided && (int32_t)(millis() - gPendingSinceMs) <= 2000) return;
+
+  if (!ok) {
+    gPendingClient.println("ERR auth");
+    Serial.println("[TCP] pending auth failed -> closing it (current connection kept)");
+    closePendingClient();
+    return;
+  }
+  Serial.println("[TCP] auth ok -> replacing previous connection");
+  gCurrentClient.stop();
+  ns2Neutral("replaced by authenticated connection");
+  gCurrentClient  = gPendingClient;
+  gPendingClient  = WiFiClient();   // drop our reference so a later stop() cannot hit it
+  gPendingLineBuffer = "";
+  gPendingOpen    = false;
+  gWifiLineBuffer = "";
+  gLastRxMs       = millis();
+  gHbNeutralDone  = false;
+  gClientAuthed   = true;
+  gCurrentClient.println("OK AUTH");
+}
+
 void processWifiClientTask() {
   if (!wifiStarted || !gServer) return;
 
@@ -2016,7 +2083,20 @@ void processWifiClientTask() {
   // Always accept a new connection, replacing any existing client: when the peer dies
   // without FIN (force-quit, sleep, out of range) connected() stays true forever.
   WiFiClient newClient = gServer->accept();
-  if (newClient) {
+  if (newClient && gLinkConfig.token.length() > 0 && gClientAuthed &&
+      gCurrentClient && gCurrentClient.connected()) {
+    // ns2: only a correct AUTH may replace the authenticated client -> hold the new one
+    if (gPendingOpen) {
+      Serial.println("[TCP] another connection -> closing the previous pending one");
+      closePendingClient();
+    }
+    gPendingClient = newClient;
+    gPendingClient.setNoDelay(true);
+    gPendingLineBuffer = "";
+    gPendingSinceMs    = millis();
+    gPendingOpen       = true;
+    Serial.println("[TCP] new app connection -> pending until AUTH");
+  } else if (newClient) {
     if (gCurrentClient && gCurrentClient.connected()) {
       Serial.println("[TCP] new app connection -> dropping previous one");
       gCurrentClient.stop();
@@ -2030,6 +2110,8 @@ void processWifiClientTask() {
     gClientAuthed   = (gLinkConfig.token.length() == 0);
     Serial.println("[TCP] app connected");
   }
+
+  processPendingClient();
 
   if (gCurrentClient && gCurrentClient.connected()) {
     while (gCurrentClient.available()) {
@@ -2057,6 +2139,8 @@ void processWifiClientTask() {
           }
           if (line.equalsIgnoreCase("PING")) {
             gCurrentClient.println("PONG");
+          } else if (line.startsWith("AUTH ")) {
+            gCurrentClient.println("OK AUTH");   // ns2: already authed; never log the value
           } else {
             Serial.print("CMD: ");
             Serial.println(line);
