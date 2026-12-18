@@ -297,6 +297,20 @@ String firstCsvToken(const String &v) {
 }
 
 // ==============================
+// hbms value: digits only, 0-60000 (anything else is rejected, never read as 0)
+bool ns2ParseHbms(const String &s, uint32_t &out) {
+  String t = s;
+  t.trim();
+  if (t.length() == 0 || t.length() > 5) return false;
+  for (unsigned i = 0; i < t.length(); i++) {
+    if (t[i] < '0' || t[i] > '9') return false;
+  }
+  long v = t.toInt();
+  if (v < 0 || v > 60000) return false;
+  out = (uint32_t)v;
+  return true;
+}
+
 // Load config from /link.cfg
 //   1: ssid
 //   2: password
@@ -313,6 +327,9 @@ String firstCsvToken(const String &v) {
 //  12: switchmap (the C token for usbmode=switch/procon)   NOTE: same as ds4map
 //  13: glmask,grmask (8-digit hex P2_BTN_* masks)   NOTE: an older file without it
 //      means both are 0, i.e. GL/GR unassigned
+//  14: hbms (0-60000, digits only)   NOTE: heartbeat timeout in ms, 0 = off; an older
+//      file without it, or an invalid value, means the default 300
+//  15: token   NOTE: if set, the first TCP line must be "AUTH <token>"; empty = no auth
 // ==============================
 // Returns whether the Wi-Fi fields are valid. mode/btname are applied as far as the
 // file could be read (BT runs on its defaults even with no file).
@@ -396,8 +413,8 @@ bool loadLinkConfig() {
 
   // ns2: heartbeat ms (a missing line in an older file keeps the default 300)
   if (hbl.length()) {
-    long v = hbl.toInt();
-    if (v >= 0 && v <= 60000) gLinkConfig.hbMs = (uint32_t)v;
+    uint32_t hv;
+    if (ns2ParseHbms(hbl, hv)) gLinkConfig.hbMs = hv;
   }
   gLinkConfig.token = tok;
 
@@ -1233,11 +1250,12 @@ void handleConfigCommand(const String &line) {
     incomingCfg.macroOn = (v == "on" || v == "1" || v == "true");
     Serial.print("[CFG] macro="); Serial.println(incomingCfg.macroOn ? "on" : "off");
   } else if (line.startsWith("hbms=")) {
-    long v = line.substring(5).toInt();
-    if (v < 0 || v > 60000) {
-      Serial.println("[CFG] hbms out of range (0-60000)");
+    uint32_t hv;
+    if (!ns2ParseHbms(line.substring(5), hv)) {
+      Serial.print("[CFG] hbms invalid (0-60000 digits only): ");
+      Serial.println(line.substring(5));
     } else {
-      incomingCfg.hbMs = (uint32_t)v;
+      incomingCfg.hbMs = hv;
       Serial.print("[CFG] hbms="); Serial.println(incomingCfg.hbMs);
     }
   } else if (line.startsWith("token=")) {
