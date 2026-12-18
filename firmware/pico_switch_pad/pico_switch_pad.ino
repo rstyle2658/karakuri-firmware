@@ -41,11 +41,13 @@ struct LinkConfig {
   uint32_t grMask;
   bool macroOn;      // dongle macro recorder (record/replay controller input; mode=dongle only)
   bool valid;        // whether the Wi-Fi fields are complete (required only when mode=wifi)
+  uint32_t hbMs;     // ns2: neutral after this many ms without a TCP line (0 = off)
+  String token;      // ns2: if set, the first TCP line must be "AUTH <token>"
 };
 
 LinkConfig gLinkConfig = {
   "bt", "", "", "", IPAddress(), "", IPAddress(), IPAddress(),
-  "sinput", "touchpad", "none", 0, 0, false, false
+  "sinput", "touchpad", "none", 0, 0, false, false, 300, ""
 };
 bool wifiStarted  = false;
 bool gWifiEnabled = false;   // whether we intend to use Wi-Fi (gates automatic reconnection)
@@ -222,6 +224,10 @@ uint16_t gTcpPort   = 5000;
 
 WiFiClient gCurrentClient;
 String     gWifiLineBuffer = "";
+// ns2: heartbeat / auth state of the current TCP client
+uint32_t gLastRxMs      = 0;
+bool     gHbNeutralDone = true;
+bool     gClientAuthed  = false;
 
 // For the Wi-Fi supervisor task (declared here because startWifiFromConfig touches it too)
 uint32_t gWifiSuperviseNext = 0;
@@ -321,6 +327,7 @@ bool loadLinkConfig() {
   gLinkConfig.glMask   = 0;
   gLinkConfig.grMask   = 0;
   gLinkConfig.macroOn  = false;
+  gLinkConfig.hbMs = 300; gLinkConfig.token = "";
 
   if (!ensureFS()) {
     Serial.println("[CFG] loadLinkConfig: FS not mounted");
@@ -357,6 +364,8 @@ bool loadLinkConfig() {
   String mac  = f.readStringUntil('\n'); mac.trim();
   String swm  = f.readStringUntil('\n'); swm.trim();
   String gmk  = f.readStringUntil('\n'); gmk.trim();
+  String hbl  = f.readStringUntil('\n'); hbl.trim();
+  String tok  = f.readStringUntil('\n'); tok.trim();
   f.close();
 
   gLinkConfig.mode    = normalizeMode(mode);
@@ -384,6 +393,13 @@ bool loadLinkConfig() {
       }
     }
   }
+
+  // ns2: heartbeat ms (a missing line in an older file keeps the default 300)
+  if (hbl.length()) {
+    long v = hbl.toInt();
+    if (v >= 0 && v <= 60000) gLinkConfig.hbMs = (uint32_t)v;
+  }
+  gLinkConfig.token = tok;
 
   // BT mode never uses the Wi-Fi settings. Printing them looks like an attempt to
   // connect to Wi-Fi, so print neither the validation log nor the values
@@ -475,6 +491,8 @@ bool saveLinkConfig(const LinkConfig &cfg) {
              (unsigned long)(cfg.grMask & GLGR_ASSIGNABLE_MASK));
     ok &= f.println(buf) > 0;
   }
+  ok &= f.println(cfg.hbMs) > 0;
+  ok &= f.println(cfg.token) > 0;
   if (ok && f.getWriteError()) ok = false;
   f.close();
 
@@ -1046,6 +1064,8 @@ void handleConfigCommand(const String &line) {
         Serial.print("port="); Serial.println(gLinkConfig.port);
         Serial.print("gw=");   Serial.println(gLinkConfig.gateway);
         Serial.print("sn=");   Serial.println(gLinkConfig.subnet);
+        Serial.print("hbms="); Serial.println(gLinkConfig.hbMs);
+        Serial.print("# token len="); Serial.println(gLinkConfig.token.length());
         Serial.print("# ssid len="); Serial.print(gLinkConfig.ssid.length());
         Serial.print(", pass len="); Serial.println(gLinkConfig.password.length());
       } else {
@@ -1212,6 +1232,18 @@ void handleConfigCommand(const String &line) {
     v.toLowerCase();
     incomingCfg.macroOn = (v == "on" || v == "1" || v == "true");
     Serial.print("[CFG] macro="); Serial.println(incomingCfg.macroOn ? "on" : "off");
+  } else if (line.startsWith("hbms=")) {
+    long v = line.substring(5).toInt();
+    if (v < 0 || v > 60000) {
+      Serial.println("[CFG] hbms out of range (0-60000)");
+    } else {
+      incomingCfg.hbMs = (uint32_t)v;
+      Serial.print("[CFG] hbms="); Serial.println(incomingCfg.hbMs);
+    }
+  } else if (line.startsWith("token=")) {
+    incomingCfg.token = line.substring(6);
+    incomingCfg.token.trim();
+    Serial.print("[CFG] token len="); Serial.println(incomingCfg.token.length());
   } else {
     Serial.print("[CFG] unknown line in CFG mode: ");
     Serial.println(line);
@@ -1896,6 +1928,7 @@ void processWifiSupervisorTask() {
     if (gCurrentClient) {
       gCurrentClient.stop();
     }
+    ns2Neutral("wifi link lost");
     gWifiLineBuffer = "";
     wifiStarted     = false;
     gWifiDownTicks  = 0;
@@ -1923,6 +1956,7 @@ void processWifiClientTask() {
     Serial.println("[TCP] app disconnected");
     gCurrentClient.stop();
     gWifiLineBuffer = "";
+    ns2Neutral("tcp disconnected");
   }
 
   // Always accept a new connection, replacing any existing client: when the peer dies
@@ -1932,31 +1966,46 @@ void processWifiClientTask() {
     if (gCurrentClient && gCurrentClient.connected()) {
       Serial.println("[TCP] new app connection -> dropping previous one");
       gCurrentClient.stop();
+      ns2Neutral("replaced by new connection");
     }
     gCurrentClient  = newClient;
+    gCurrentClient.setNoDelay(true);
     gWifiLineBuffer = "";
+    gLastRxMs       = millis();
+    gHbNeutralDone  = false;
+    gClientAuthed   = (gLinkConfig.token.length() == 0);
     Serial.println("[TCP] app connected");
   }
 
-  // Handle I/O if a client is connected
   if (gCurrentClient && gCurrentClient.connected()) {
     while (gCurrentClient.available()) {
       char c = gCurrentClient.read();
       if (c == '\n') {
         String line = gWifiLineBuffer;
-        line.trim();
-        if (line.equalsIgnoreCase("PING")) {
-          gCurrentClient.println("PONG");
-        } else if (line.length()) {
-          Serial.print("CMD: ");
-          Serial.println(line);
-          handleCommand(line, &gCurrentClient);
-        }
         gWifiLineBuffer = "";
+        line.trim();
+        if (line.length()) {
+          gLastRxMs      = millis();
+          gHbNeutralDone = false;
+          if (line.equalsIgnoreCase("PING")) {
+            gCurrentClient.println("PONG");
+          } else {
+            Serial.print("CMD: ");
+            Serial.println(line);
+            handleCommand(line, &gCurrentClient);
+          }
+        }
       } else if (c != '\r') {
-        gWifiLineBuffer += c;
+        if (gWifiLineBuffer.length() < 256) gWifiLineBuffer += c;
       }
       yield();
+    }
+
+    // ns2: the Mac went quiet -> let go of everything (once per silence)
+    if (gLinkConfig.hbMs > 0 && !gHbNeutralDone &&
+        (int32_t)(millis() - gLastRxMs) > (int32_t)gLinkConfig.hbMs) {
+      ns2Neutral("heartbeat timeout");
+      gHbNeutralDone = true;
     }
   }
 }
