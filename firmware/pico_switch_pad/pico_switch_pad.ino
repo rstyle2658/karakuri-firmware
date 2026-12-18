@@ -2041,6 +2041,20 @@ void processWifiClientTask() {
         if (line.length()) {
           gLastRxMs      = millis();
           gHbNeutralDone = false;
+          if (!gClientAuthed) {
+            if (line == String("AUTH ") + gLinkConfig.token) {
+              gClientAuthed = true;
+              gCurrentClient.println("OK AUTH");
+              Serial.println("[TCP] auth ok");
+              continue;
+            }
+            gCurrentClient.println("ERR auth");
+            Serial.println("[TCP] auth failed -> closing");
+            gCurrentClient.stop();
+            gWifiLineBuffer = "";
+            ns2Neutral("auth failed");
+            return;
+          }
           if (line.equalsIgnoreCase("PING")) {
             gCurrentClient.println("PONG");
           } else {
