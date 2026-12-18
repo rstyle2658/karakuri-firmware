@@ -232,6 +232,7 @@ bool     gClientAuthed  = false;
 // For the Wi-Fi supervisor task (declared here because startWifiFromConfig touches it too)
 uint32_t gWifiSuperviseNext = 0;
 uint32_t gWifiRetryNext     = 0;
+uint32_t gWifiOfflineSince = 0;   // ns2: 0 = online
 
 // Scratch buffers that avoid String reallocation (reserved in setup())
 String gCmdLine  = "";
@@ -811,6 +812,13 @@ void handleConfigCommand(const String &line) {
     Serial.print("[FW] VERSION ");
     Serial.println(FW_VERSION);
     return;
+  }
+
+  // ns2: serial-only test hook for the hardware watchdog
+  if (line == "DEBUG HANG") {
+    Serial.println("[DEBUG] hang (watchdog should reboot)");
+    Serial.flush();
+    while (true) { }
   }
 
   // Toggles the protocol-investigation logs ([GATT]/[P2RSP] and friends).
@@ -1855,21 +1863,26 @@ bool wlanBeginAndWait(uint32_t timeoutMs) {
   int lastSt = -100;
   bool ok = false;
 
+  uint32_t nextPoll = millis();
   while ((int32_t)(millis() - t0) < (int32_t)timeoutMs) {
-    int st = WiFi.status();
-    if (st != lastSt) {
-      lastSt = st;
-      Serial.print("[WLAN] status: ");
-      Serial.println(wlanStatusName(st));
+    rp2040.wdt_reset();
+    if ((int32_t)(millis() - nextPoll) >= 0) {
+      nextPoll = millis() + 100;
+      int st = WiFi.status();
+      if (st != lastSt) {
+        lastSt = st;
+        Serial.print("[WLAN] status: ");
+        Serial.println(wlanStatusName(st));
+      }
+      if (st == WL_CONNECTED) {
+        ok = true;
+        break;
+      }
+      if (st == WL_NO_SSID_AVAIL) {
+        break;   // a failure that waiting will not fix
+      }
     }
-    if (st == WL_CONNECTED) {
-      ok = true;
-      break;
-    }
-    if (st == WL_NO_SSID_AVAIL) {
-      break;   // a failure that waiting will not fix
-    }
-    delay(100);
+    delay(1);
     yield();
     // Keep serial, HID and macros alive while waiting (RESET and other radio commands
     // are refused by the gWlanConnecting guard). processWifiClientTask() does nothing
@@ -1894,6 +1907,7 @@ void processWifiSupervisorTask() {
   int st = WiFi.status();
 
   if (st == WL_CONNECTED) {
+    gWifiOfflineSince = 0;
     gWifiDownTicks = 0;
     gWifiJoinSince = 0;
     if (!wifiStarted) {
@@ -1909,6 +1923,17 @@ void processWifiSupervisorTask() {
       }
     }
     return;
+  }
+
+  // ns2: offline for too long -> reboot (recovers from a wedged radio/driver)
+  if (gWifiOfflineSince == 0) {
+    gWifiOfflineSince = now ? now : 1;
+  } else if ((int32_t)(now - gWifiOfflineSince) > 120000) {
+    Serial.println("[WLAN] offline for 120s -> reboot");
+    ns2Neutral("wifi offline reboot");
+    Serial.flush();
+    delay(100);
+    rp2040.reboot();
   }
 
   // ---- Disconnected: report the current state every 5 seconds (never wait silently) ----
@@ -3566,9 +3591,16 @@ void setup() {
     gActiveTransport = "bt";
     startBleFromConfig();
   }
+
+  // ns2: hardware watchdog, only on the Wi-Fi path (bt/dongle paths were not audited for long waits)
+  if (gActiveTransport == "wifi") {
+    rp2040.wdt_begin(8000);
+    Serial.println("[WDT] enabled 8000ms");
+  }
 }
 
 void loop() {
+  rp2040.wdt_reset();
   processSerialInput();
   processWifiSupervisorTask();
   processWifiClientTask();
