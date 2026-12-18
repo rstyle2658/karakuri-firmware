@@ -234,6 +234,20 @@ String     gPendingLineBuffer = "";
 uint32_t   gPendingSinceMs    = 0;
 bool       gPendingOpen       = false;
 
+// ns2: gCurrentClient is a connection we have not closed yet. operator bool cannot tell:
+// it stays true after stop() while received data is unread, and turns false (without any
+// disconnect handling) when lwIP aborts a peer-closed pcb with nothing left to read.
+bool gClientOpen = false;
+
+// ns2: close the current client for good. stop() keeps the unread data, so also drop the
+// reference (a stopped client must never look disconnected again).
+void dropCurrentClient() {
+  gCurrentClient.stop();
+  gCurrentClient  = WiFiClient();
+  gClientOpen     = false;
+  gWifiLineBuffer = "";
+}
+
 void closePendingClient() {
   gPendingClient.stop();
   gPendingClient     = WiFiClient();   // drop our reference (it may be promoted later)
@@ -576,11 +590,8 @@ void stopWifiServer() {
   // ns2: keep the listener (bound to ANY, it survives WIFI_OFF). Re-binding the same port
   // fails with ERR_USE while a connection we closed first is in TIME_WAIT (lwIP SO_REUSE=0).
 
-  if (gCurrentClient) {
-    gCurrentClient.stop();
-  }
+  dropCurrentClient();
   if (gPendingOpen) closePendingClient();
-  gWifiLineBuffer = "";
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -2000,12 +2011,9 @@ void processWifiSupervisorTask() {
     Serial.println(wlanStatusName(st));
 
     // Keep the server; only drop the client
-    if (gCurrentClient) {
-      gCurrentClient.stop();
-    }
+    dropCurrentClient();
     if (gPendingOpen) closePendingClient();
     ns2Neutral("wifi link lost");
-    gWifiLineBuffer = "";
     wifiStarted     = false;
     gWifiDownTicks  = 0;
     gWifiRetryNext  = now;
@@ -2056,9 +2064,10 @@ void processPendingClient() {
     return;
   }
   Serial.println("[TCP] auth ok -> replacing previous connection");
-  gCurrentClient.stop();
+  dropCurrentClient();
   ns2Neutral("replaced by authenticated connection");
-  gCurrentClient  = gPendingClient;
+  gCurrentClient  = gPendingClient;   // may already be closed by the peer: read out next pass
+  gClientOpen     = true;
   gPendingClient  = WiFiClient();   // drop our reference so a later stop() cannot hit it
   gPendingLineBuffer = "";
   gPendingOpen    = false;
@@ -2072,19 +2081,11 @@ void processPendingClient() {
 void processWifiClientTask() {
   if (!wifiStarted || !gServer) return;
 
-  // Check whether the client disconnected since last time
-  if (gCurrentClient && !gCurrentClient.connected()) {
-    Serial.println("[TCP] app disconnected");
-    gCurrentClient.stop();
-    gWifiLineBuffer = "";
-    ns2Neutral("tcp disconnected");
-  }
-
   // Always accept a new connection, replacing any existing client: when the peer dies
   // without FIN (force-quit, sleep, out of range) connected() stays true forever.
   WiFiClient newClient = gServer->accept();
   if (newClient && gLinkConfig.token.length() > 0 && gClientAuthed &&
-      gCurrentClient && gCurrentClient.connected()) {
+      gClientOpen && gCurrentClient.connected()) {
     // ns2: only a correct AUTH may replace the authenticated client -> hold the new one
     if (gPendingOpen) {
       Serial.println("[TCP] another connection -> closing the previous pending one");
@@ -2097,12 +2098,13 @@ void processWifiClientTask() {
     gPendingOpen       = true;
     Serial.println("[TCP] new app connection -> pending until AUTH");
   } else if (newClient) {
-    if (gCurrentClient && gCurrentClient.connected()) {
+    if (gClientOpen) {
       Serial.println("[TCP] new app connection -> dropping previous one");
-      gCurrentClient.stop();
+      dropCurrentClient();
       ns2Neutral("replaced by new connection");
     }
     gCurrentClient  = newClient;
+    gClientOpen     = true;
     gCurrentClient.setNoDelay(true);
     gWifiLineBuffer = "";
     gLastRxMs       = millis();
@@ -2113,7 +2115,9 @@ void processWifiClientTask() {
 
   processPendingClient();
 
-  if (gCurrentClient && gCurrentClient.connected()) {
+  // ns2: read the lines even after the peer's FIN (connected() is 0 in CLOSE_WAIT although
+  // data is still unread), then treat the connection as disconnected exactly once
+  if (gClientOpen) {
     while (gCurrentClient.available()) {
       char c = gCurrentClient.read();
       if (c == '\n') {
@@ -2132,8 +2136,7 @@ void processWifiClientTask() {
             }
             gCurrentClient.println("ERR auth");
             Serial.println("[TCP] auth failed -> closing");
-            gCurrentClient.stop();
-            gWifiLineBuffer = "";
+            dropCurrentClient();
             ns2Neutral("auth failed");
             return;
           }
@@ -2151,6 +2154,13 @@ void processWifiClientTask() {
         if (gWifiLineBuffer.length() < 256) gWifiLineBuffer += c;
       }
       yield();
+    }
+
+    if (!gCurrentClient.connected()) {
+      Serial.println("[TCP] app disconnected");
+      dropCurrentClient();
+      ns2Neutral("tcp disconnected");
+      return;
     }
 
     // ns2: the Mac went quiet -> let go of everything (once per silence)
