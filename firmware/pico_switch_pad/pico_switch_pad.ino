@@ -1461,6 +1461,17 @@ void tickMacro() {
   }
 }
 
+// ---- ns2: put the whole pad back to neutral (also stops a macro) ----
+void ns2Neutral(const char *why) {
+  if (macroRunning || macroLoading || macroLoaded) clearMacro(); else cancelTap();
+  Gamepad.releaseAll();
+  dpadCenter();
+  centerSticks();
+  sendReport();
+  Serial.print("[SAFE] neutral: ");
+  Serial.println(why);
+}
+
 // ---- Command handler ----
 void handleCommand(const String& rawLine, Print *client) {
   // Put it into the reusable buffer (handleCommand is not re-entrant)
@@ -1709,6 +1720,26 @@ void handleCommand(const String& rawLine, Print *client) {
     }
   }
 
+  // STATE <buttons_hex> <hat> <lx> <ly> <rx> <ry> : set the whole pad in one report (ns2)
+  //   buttons: bit n = NSButton n (Y=0 B=1 A=2 X=3 L=4 R=5 ZL=6 ZR=7 MINUS=8 PLUS=9
+  //   LSTICK=10 RSTICK=11 HOME=12 CAPTURE=13). hat: 0-7 (0=up, clockwise) or 15 = center
+  else if (upper.startsWith("STATE ")) {
+    unsigned int btn = 0, hat = 0, lx = 0, ly = 0, rx = 0, ry = 0;
+    char tail = 0;
+    int n = sscanf(line.c_str() + 6, "%x %u %u %u %u %u %c", &btn, &hat, &lx, &ly, &rx, &ry, &tail);
+    if (n != 6 || btn > 0x3FFF || (hat > 7 && hat != 15) || lx > 255 || ly > 255 || rx > 255 || ry > 255) {
+      Serial.print("[CMD] bad STATE: ");
+      Serial.println(line);
+      if (client && (!internalMacroPlayback || macroFirstPass)) client->println("ERR bad STATE");
+      return;
+    }
+    cancelTap();
+    Gamepad.buttons((uint16_t)btn);
+    Gamepad.dPad((NSDirection_t)hat);
+    setLeftStick((uint8_t)lx, (uint8_t)ly);
+    setRightStick((uint8_t)rx, (uint8_t)ry);
+  }
+
   // VERSION (Wi-Fi & Serial)
   else if (upper == "VERSION") {
     Serial.print("[FW] VERSION ");
@@ -1914,7 +1945,9 @@ void processWifiClientTask() {
       if (c == '\n') {
         String line = gWifiLineBuffer;
         line.trim();
-        if (line.length()) {
+        if (line.equalsIgnoreCase("PING")) {
+          gCurrentClient.println("PONG");
+        } else if (line.length()) {
           Serial.print("CMD: ");
           Serial.println(line);
           handleCommand(line, &gCurrentClient);
