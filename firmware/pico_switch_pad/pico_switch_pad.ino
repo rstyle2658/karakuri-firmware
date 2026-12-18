@@ -585,13 +585,15 @@ bool writeFactoryDefaultLinkConfig() {
 // Wi-Fi start/stop helpers
 // ==============================
 void stopWifiServer() {
-  Serial.println("[WLAN] stopping radio and TCP server...");
+  Serial.println("[WLAN] stopping radio (the TCP listener is kept)...");
 
   // ns2: keep the listener (bound to ANY, it survives WIFI_OFF). Re-binding the same port
   // fails with ERR_USE while a connection we closed first is in TIME_WAIT (lwIP SO_REUSE=0).
 
   dropCurrentClient();
   if (gPendingOpen) closePendingClient();
+  // ns2: heartbeat stops once wifiStarted=false, so release any held input here
+  ns2Neutral("wifi stopped");
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -2081,8 +2083,9 @@ void processPendingClient() {
 void processWifiClientTask() {
   if (!wifiStarted || !gServer) return;
 
-  // Always accept a new connection, replacing any existing client: when the peer dies
-  // without FIN (force-quit, sleep, out of range) connected() stays true forever.
+  // Accept new connections every pass. Without a token a new one replaces the current
+  // client (the peer may have died without FIN, so connected() stays true forever).
+  // With a token only a correct AUTH may replace a live authenticated client.
   WiFiClient newClient = gServer->accept();
   if (newClient && gLinkConfig.token.length() > 0 && gClientAuthed &&
       gClientOpen && gCurrentClient.connected()) {
@@ -3649,6 +3652,12 @@ void setup() {
   }
   delay(1000);        // wait for HID initialization
   Serial.println("Booting Pico W Switch Pad...");
+  {
+    static const char* const kResetNames[] = {"UNKNOWN", "PWRON", "RUN_PIN", "SOFT", "WDT",
+                                              "DEBUG", "GLITCH", "BROWNOUT"};
+    unsigned rr = (unsigned)rp2040.getResetReason();
+    Serial.printf("[BOOT] reset reason: %s\n", rr < 8 ? kResetNames[rr] : "UNKNOWN");
+  }
 
   // Pre-reserve the buffers that tend to grow (sizes are rough)
   serialLine.reserve(256);
