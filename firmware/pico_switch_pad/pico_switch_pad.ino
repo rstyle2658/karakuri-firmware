@@ -265,6 +265,7 @@ uint32_t gWifiSuperviseNext = 0;
 uint32_t gWifiRetryNext     = 0;
 uint32_t gWifiOfflineSince = 0;   // ns2: 0 = online
 void wlanLinkConfirmed(uint32_t now);   // ns2: power save off + gateway check restart
+extern bool gGwReconnected;             // ns2: defined with the gateway check below
 
 // Scratch buffers that avoid String reallocation (reserved in setup())
 String gCmdLine  = "";
@@ -668,8 +669,8 @@ bool startWifiFromConfig() {
   if (wlanBeginAndWait(15000)) {
     Serial.print("[WLAN] router connected, IP = ");
     Serial.println(WiFi.localIP());
-    wlanLinkConfirmed(millis());
     if (startTcpServer()) {
+      wlanLinkConfirmed(millis());   // power save off + gateway checks, once per confirmed link
       wifiStarted = true;
       Serial.print("[TCP] server listening on port ");
       Serial.print(gTcpPort);
@@ -1117,6 +1118,7 @@ void handleConfigCommand(const String &line) {
 
     Serial.println("[CFG] Applying new Wi-Fi config (reconnect)...");
     stopWifiServer();
+    gGwReconnected = false;   // manual reconnect: a later outage gets its own reconnect first
     if (startWifiFromConfig()) {
       Serial.println("[CFG] RESET handler done (connecting in background).");
     } else {
@@ -1988,6 +1990,7 @@ uint32_t          gGwSentAt     = 0;
 uint32_t          gGwCheckNext  = 0;
 uint8_t           gGwFails      = 0;     // consecutive failed checks
 bool              gGwReconnected = false;// already reconnected once for this outage
+bool              gGwDown       = false; // outage seen (cleared only when a check succeeds)
 
 static u8_t gwProbeRecv(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *addr) {
   (void)arg; (void)pcb;
@@ -2037,12 +2040,16 @@ void wlanLinkConfirmed(uint32_t now) {
 
 static void gwCheckDone(bool reached, uint32_t now) {
   if (reached) {
-    if (gGwFails > 0) Serial.println("[WLAN] gateway reachable again");
+    if (gGwDown) Serial.println("[WLAN] gateway reachable again");
+    gGwDown = false;
     gGwFails = 0;
     gGwReconnected = false;
     return;
   }
-  if (++gGwFails == 1) Serial.println("[WLAN] gateway unreachable");
+  if (++gGwFails == 1) {
+    Serial.println("[WLAN] gateway unreachable");
+    gGwDown = true;
+  }
   if (gGwFails < GW_FAILS_LIMIT) return;
 
   if (gGwReconnected) {
@@ -2107,8 +2114,8 @@ void processWifiSupervisorTask() {
     if (!wifiStarted) {
       Serial.print("[WLAN] router connected, IP = ");
       Serial.println(WiFi.localIP());
-      wlanLinkConfirmed(now);
       if (startTcpServer()) {
+        wlanLinkConfirmed(now);   // power save off + gateway checks, once per confirmed link
         wifiStarted = true;
         Serial.print("[TCP] server listening on port ");
         Serial.print(gTcpPort);
