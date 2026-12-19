@@ -2,4 +2,4 @@
 #pragma once
 
 // GitHub Actions rewrites this line
-#define FW_VERSION "0.0.4-ns2.4c"
+#define FW_VERSION "0.0.5-ns2.5"

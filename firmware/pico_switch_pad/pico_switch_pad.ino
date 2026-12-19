@@ -3,6 +3,11 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <WiFi.h>
+#include <pico/cyw43_arch.h>   // ns2: cyw43_state / cyw43_wifi_* (power save, DEBUG WIFI DROP)
+#include <lwip/raw.h>            // ns2: gateway reachability probe (ICMP echo)
+#include <lwip/icmp.h>
+#include <lwip/inet_chksum.h>
+#include <lwip/prot/ip4.h>
 #include <LittleFS.h>
 #include "switch_tinyusb.h"
 #include "ble_link.h"
@@ -259,6 +264,7 @@ void closePendingClient() {
 uint32_t gWifiSuperviseNext = 0;
 uint32_t gWifiRetryNext     = 0;
 uint32_t gWifiOfflineSince = 0;   // ns2: 0 = online
+void wlanLinkConfirmed(uint32_t now);   // ns2: power save off + gateway check restart
 
 // Scratch buffers that avoid String reallocation (reserved in setup())
 String gCmdLine  = "";
@@ -662,6 +668,7 @@ bool startWifiFromConfig() {
   if (wlanBeginAndWait(15000)) {
     Serial.print("[WLAN] router connected, IP = ");
     Serial.println(WiFi.localIP());
+    wlanLinkConfirmed(millis());
     if (startTcpServer()) {
       wifiStarted = true;
       Serial.print("[TCP] server listening on port ");
@@ -853,6 +860,30 @@ void handleConfigCommand(const String &line) {
     Serial.println("[DEBUG] hang (watchdog should reboot)");
     Serial.flush();
     while (true) { }
+  }
+
+  // ns2: serial-only test hook: disassociate the radio from the AP without touching the
+  // firmware's own state (wifiStarted, gWifiEnabled, ...). The driver clears its join state
+  // on our own DISASSOC event, so put it back: that is what an AP-side drop looks like
+  // (a LINK-down event leaves the join state alone and WiFi.status() keeps reading CONNECTED).
+  if (line == "DEBUG WIFI DROP") {
+    if (gActiveTransport != "wifi") {
+      Serial.println("[DEBUG] wifi drop ignored (mode is not wifi)");
+      return;
+    }
+    uint32_t pm = 0;
+    int pmRet = cyw43_wifi_get_pm(&cyw43_state, &pm);
+    uint32_t joinState = cyw43_state.wifi_join_state;
+    int ret = cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    uint32_t t0 = millis();
+    while (cyw43_state.wifi_join_state != 0 && (int32_t)(millis() - t0) < 1000) delay(5);
+    cyw43_thread_enter();
+    cyw43_state.wifi_join_state = joinState;
+    cyw43_thread_exit();
+    Serial.printf("[DEBUG] wifi drop (leave=%d, pm=0x%06lx/%d, join 0x%04lx restored after %lums)\n",
+                  ret, (unsigned long)pm, pmRet, (unsigned long)joinState,
+                  (unsigned long)(millis() - t0));
+    return;
   }
 
   // Toggles the protocol-investigation logs ([GATT]/[P2RSP] and friends).
@@ -1937,6 +1968,126 @@ bool wlanBeginAndWait(uint32_t timeoutMs) {
   return ok;
 }
 
+// ==============================
+// ns2: gateway reachability (WiFi.status() can keep reading CONNECTED after the AP has
+// dropped us: a LINK-down event does not clear the driver's join state). Every 30s send one
+// ICMP echo to the gateway and look for the reply on the following supervisor ticks.
+// raw_* / pbuf_* are wrapped by the core with the lwIP lock; the callback runs in lwIP context.
+// ==============================
+const uint16_t GW_PROBE_ID       = 0x4E32;   // "N2"
+const uint32_t GW_CHECK_EVERY_MS = 30000;
+const uint32_t GW_REPLY_WAIT_MS  = 3000;
+const uint8_t  GW_FAILS_LIMIT    = 3;
+
+struct raw_pcb   *gGwPcb        = nullptr;
+volatile uint32_t gGwAddr      = 0;     // gateway (network order) the probe went to
+volatile uint16_t gGwReplySeq   = 0;     // seq of the last echo reply seen from the gateway
+uint16_t          gGwSeq        = 0;
+bool              gGwWaiting    = false; // a probe is out, its reply not seen yet
+uint32_t          gGwSentAt     = 0;
+uint32_t          gGwCheckNext  = 0;
+uint8_t           gGwFails      = 0;     // consecutive failed checks
+bool              gGwReconnected = false;// already reconnected once for this outage
+
+static u8_t gwProbeRecv(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *addr) {
+  (void)arg; (void)pcb;
+  const struct ip_hdr *iph = ip4_current_header();
+  if (!iph || !addr || ip_addr_get_ip4_u32(addr) != gGwAddr) return 0;
+  uint16_t hl = IPH_HL_BYTES(iph);
+  struct icmp_echo_hdr e;
+  if (pbuf_copy_partial(p, &e, sizeof(e), hl) != sizeof(e)) return 0;
+  if (ICMPH_TYPE(&e) != ICMP_ER || e.id != PP_HTONS(GW_PROBE_ID)) return 0;
+  gGwReplySeq = lwip_ntohs(e.seqno);
+  pbuf_free(p);
+  return 1;   // ours: eaten
+}
+
+static bool gwProbeSend() {
+  if (!gGwPcb) {
+    gGwPcb = raw_new(IP_PROTO_ICMP);
+    if (!gGwPcb) return false;
+    raw_recv(gGwPcb, gwProbeRecv, nullptr);
+    raw_bind(gGwPcb, IP_ADDR_ANY);
+  }
+  struct pbuf *p = pbuf_alloc(PBUF_IP, sizeof(struct icmp_echo_hdr), PBUF_RAM);
+  if (!p) return false;
+  struct icmp_echo_hdr *e = (struct icmp_echo_hdr *)p->payload;
+  ICMPH_TYPE_SET(e, ICMP_ECHO);
+  ICMPH_CODE_SET(e, 0);
+  e->id     = PP_HTONS(GW_PROBE_ID);
+  e->seqno  = lwip_htons(++gGwSeq);
+  e->chksum = 0;
+  e->chksum = inet_chksum(e, sizeof(struct icmp_echo_hdr));
+  gGwAddr = gLinkConfig.gateway.v4();
+  ip_addr_t gw;
+  ip_addr_set_ip4_u32(&gw, gGwAddr);
+  raw_sendto(gGwPcb, p, &gw);   // an unresolved ARP queues it; the ARP request goes out now
+  pbuf_free(p);
+  return true;
+}
+
+// Called whenever the link is (re)confirmed: radio power save off, fresh gateway checks.
+void wlanLinkConfirmed(uint32_t now) {
+  WiFi.noLowPowerMode();   // WiFi.begin() does this only when it returns success
+  Serial.println("[WLAN] power save off");
+  gGwWaiting   = false;
+  gGwFails     = 0;
+  gGwCheckNext = now + GW_CHECK_EVERY_MS;
+}
+
+static void gwCheckDone(bool reached, uint32_t now) {
+  if (reached) {
+    if (gGwFails > 0) Serial.println("[WLAN] gateway reachable again");
+    gGwFails = 0;
+    gGwReconnected = false;
+    return;
+  }
+  if (++gGwFails == 1) Serial.println("[WLAN] gateway unreachable");
+  if (gGwFails < GW_FAILS_LIMIT) return;
+
+  if (gGwReconnected) {
+    Serial.println("[WLAN] gateway unreachable after reconnect -> reboot");
+    ns2Neutral("gateway unreachable reboot");
+    Serial.flush();
+    delay(100);
+    rp2040.reboot();
+  }
+  Serial.println("[WLAN] gateway unreachable x3 -> reconnect");
+  ns2Neutral("gateway unreachable");
+  gGwReconnected = true;
+  stopWifiServer();          // same path as the serial RESET (the TCP listener is kept)
+  startWifiFromConfig();
+  (void)now;
+}
+
+// Runs on the supervisor's 1s tick while WiFi.status() reads CONNECTED and wifiStarted.
+void processGatewayCheck(uint32_t now) {
+  if (gGwWaiting) {
+    if (gGwReplySeq == gGwSeq) {
+      gGwWaiting = false;
+      gwCheckDone(true, now);
+    } else if ((int32_t)(now - gGwSentAt) >= (int32_t)GW_REPLY_WAIT_MS) {
+      gGwWaiting = false;
+      gwCheckDone(false, now);
+    }
+    return;
+  }
+  if ((int32_t)(now - gGwCheckNext) < 0) return;
+  gGwCheckNext = now + GW_CHECK_EVERY_MS;
+
+  // A line from the TCP client in the last 30s already proves the path works
+  if (gLastRxMs != 0 && (int32_t)(now - gLastRxMs) < (int32_t)GW_CHECK_EVERY_MS) {
+    gwCheckDone(true, now);
+    return;
+  }
+  if (gwProbeSend()) {
+    gGwWaiting = true;
+    gGwSentAt  = now;
+  } else {
+    gwCheckDone(false, now);
+  }
+}
+
 void processWifiSupervisorTask() {
   if (!gWifiEnabled || !gLinkConfig.valid) return;
 
@@ -1956,6 +2107,7 @@ void processWifiSupervisorTask() {
     if (!wifiStarted) {
       Serial.print("[WLAN] router connected, IP = ");
       Serial.println(WiFi.localIP());
+      wlanLinkConfirmed(now);
       if (startTcpServer()) {
         wifiStarted = true;
         Serial.print("[TCP] server listening on port ");
@@ -1965,6 +2117,7 @@ void processWifiSupervisorTask() {
         Serial.println("[TCP] server start failed (port busy?)");
       }
     }
+    if (wifiStarted) processGatewayCheck(now);
     return;
   }
 
