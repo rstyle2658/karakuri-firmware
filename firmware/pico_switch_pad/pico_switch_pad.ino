@@ -2269,7 +2269,10 @@ void processPendingClient() {
       gPendingLineBuffer += c;
     }
   }
-  if (!decided && !gPendingClient.available() && !gPendingClient.connected()) {   // the peer left without a line
+  // ns2: connected() first. It turns 0 when the FIN comes in, and the lines that came before
+  // the FIN are in the buffer by then. Asked the other way round, lines and FIN arriving
+  // between the two calls were dropped with the connection.
+  if (!decided && !gPendingClient.connected() && !gPendingClient.available()) {   // the peer left without a line
     closePendingClient();
     return;
   }
@@ -2388,8 +2391,10 @@ void processWifiClientTask() {
       yield();
     }
 
-    // ns2: unread data left by the read budget is read next pass before calling it closed
-    if (!gCurrentClient.available() && !gCurrentClient.connected()) {
+    // ns2: unread data left by the read budget is read next pass before calling it closed.
+    // connected() first (see processPendingClient): lines and FIN arriving between the two
+    // calls must be read, not dropped with the connection.
+    if (!gCurrentClient.connected() && !gCurrentClient.available()) {
       Serial.println("[TCP] app disconnected");
       dropCurrentClient();
       ns2Neutral("tcp disconnected");
