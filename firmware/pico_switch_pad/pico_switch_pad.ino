@@ -597,10 +597,11 @@ void stopWifiServer() {
   // ns2: keep the listener (bound to ANY, it survives WIFI_OFF). Re-binding the same port
   // fails with ERR_USE while a connection we closed first is in TIME_WAIT (lwIP SO_REUSE=0).
 
+  // ns2: heartbeat stops once wifiStarted=false, so release any held input here
+  // (before stop(), which may wait up to 300ms for unacked data)
+  ns2Neutral("wifi stopped");
   dropCurrentClient();
   if (gPendingOpen) closePendingClient();
-  // ns2: heartbeat stops once wifiStarted=false, so release any held input here
-  ns2Neutral("wifi stopped");
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -1366,6 +1367,10 @@ int      macroDropped     = 0;   // number of steps that could not be accepted d
 bool     macroLoaded      = false;
 bool     macroLoading     = false;
 bool     macroRunning     = false;
+// ns2: ns2Neutral cut a MACRO LOAD short. The current TCP connection's lines are discarded
+// until MACRO END / MACRO STOP / a new MACRO LOAD (cleared when the connection changes).
+bool     gMacroLoadAborted  = false;
+bool     gMacroAbortReported = false;   // ERR macro aborted already sent for this abort
 
 uint32_t macroIntervalMs  = 100;
 int      macroIndex       = 0;
@@ -1593,6 +1598,10 @@ void tickMacro() {
 
 // ---- ns2: put the whole pad back to neutral (also stops a macro) ----
 void ns2Neutral(const char *why) {
+  if (macroLoading) {
+    gMacroLoadAborted   = true;
+    gMacroAbortReported = false;
+  }
   if (macroRunning || macroLoading || macroLoaded) clearMacro(); else cancelTap();
   Gamepad.releaseAll();
   dpadCenter();
@@ -1695,6 +1704,7 @@ void handleCommand(const String& rawLine, Print *client) {
       Serial.println("[MACRO] START");
     } else {
       Serial.println("[MACRO] START requested but no macro loaded");
+      if (client) client->println("ERR macro not loaded");
     }
     return;
   }
@@ -1882,11 +1892,16 @@ void handleCommand(const String& rawLine, Print *client) {
   // Do not silently drop a line we could not parse; return it to the sender.
   // But macros loop, so do not send it after the first pass (that would flood the TCP link)
   else {
+    // ns2: a stray CFG secret line (CFG mode timed out / not begun) must not be printed
+    String shown = line;
+    if (upper.startsWith("TOKEN=") || upper.startsWith("PASS=")) {
+      shown = line.substring(0, line.indexOf('=') + 1) + "********";
+    }
     Serial.print("[CMD] unknown command: ");
-    Serial.println(line);
+    Serial.println(shown);
     if (client && (!internalMacroPlayback || macroFirstPass)) {
       client->print("ERR unknown command: ");
-      client->println(line);
+      client->println(shown);
     }
     return;
   }
@@ -2083,7 +2098,7 @@ void processGatewayCheck(uint32_t now) {
   gGwCheckNext = now + GW_CHECK_EVERY_MS;
 
   // A line from the TCP client in the last 30s already proves the path works
-  if (gLastRxMs != 0 && (int32_t)(now - gLastRxMs) < (int32_t)GW_CHECK_EVERY_MS) {
+  if (gLastRxMs != 0 && (uint32_t)(now - gLastRxMs) < GW_CHECK_EVERY_MS) {
     gwCheckDone(true, now);
     return;
   }
@@ -2173,9 +2188,9 @@ void processWifiSupervisorTask() {
     Serial.println(wlanStatusName(st));
 
     // Keep the server; only drop the client
+    ns2Neutral("wifi link lost");
     dropCurrentClient();
     if (gPendingOpen) closePendingClient();
-    ns2Neutral("wifi link lost");
     wifiStarted     = false;
     gWifiDownTicks  = 0;
     gWifiRetryNext  = now;
@@ -2194,13 +2209,48 @@ void processWifiSupervisorTask() {
 // ==============================
 // Wi-Fi task (non-blocking)
 // ==============================
+const int TCP_READ_BUDGET = 512;   // ns2: bytes read per connection per loop pass
+const int TCP_LINE_MAX    = 256;   // ns2: longer lines are cut (authed) or closed (before auth)
+
+// ns2: after ns2Neutral aborted a MACRO LOAD, discard this connection's lines until
+// MACRO END / MACRO STOP / MACRO LOAD. Returns true when the line was consumed here.
+bool macroAbortDiscards(const String& line) {
+  if (!gMacroLoadAborted) return false;
+  String u = line;
+  u.toUpperCase();
+  if (u == "MACRO STOP" || u.startsWith("MACRO LOAD ")) {
+    gMacroLoadAborted = false;
+    return false;                    // handled normally
+  }
+  if (u == "MACRO END") {
+    gMacroLoadAborted = false;
+    Serial.print("[MACRO] END after aborted load, discarded = ");
+    Serial.println(macroDropped);
+    if (!gMacroAbortReported) {
+      gCurrentClient.println("ERR macro aborted");
+    } else {                         // the reconciliation shows nothing was loaded
+      gCurrentClient.print("MACRO LOADED 0 ");
+      gCurrentClient.println(macroDropped);
+    }
+    return true;
+  }
+  macroDropped++;                    // cleared by clearMacro; counts the discarded lines
+  if (!gMacroAbortReported) {
+    gMacroAbortReported = true;
+    gCurrentClient.println("ERR macro aborted");
+    Serial.println("[MACRO] load was aborted -> discarding lines until MACRO END/STOP/LOAD");
+  }
+  return true;
+}
+
 // ns2: the pending connection's first line must be the right AUTH; then it replaces the
 // authenticated client. Anything else (or 2s of silence) closes only the pending one.
 // Its lines do not count as heartbeat.
 void processPendingClient() {
   if (!gPendingOpen) return;
   bool ok = false, decided = false;
-  while (!decided && gPendingClient.available()) {
+  int budget = TCP_READ_BUDGET;   // ns2: give the loop back after this many bytes
+  while (!decided && budget-- > 0 && gPendingClient.available()) {
     char c = gPendingClient.read();
     if (c == '\n') {
       String line = gPendingLineBuffer;
@@ -2210,10 +2260,16 @@ void processPendingClient() {
       ok = (line == String("AUTH ") + gLinkConfig.token);
       decided = true;
     } else if (c != '\r') {
-      if (gPendingLineBuffer.length() < 256) gPendingLineBuffer += c;
+      if (gPendingLineBuffer.length() >= TCP_LINE_MAX) {   // ns2: no AUTH line this long
+        gPendingClient.println("ERR line too long");
+        Serial.println("[TCP] pending line too long -> closing it (current connection kept)");
+        closePendingClient();
+        return;
+      }
+      gPendingLineBuffer += c;
     }
   }
-  if (!decided && !gPendingClient.connected()) {   // the peer left without a line
+  if (!decided && !gPendingClient.available() && !gPendingClient.connected()) {   // the peer left without a line
     closePendingClient();
     return;
   }
@@ -2226,10 +2282,11 @@ void processPendingClient() {
     return;
   }
   Serial.println("[TCP] auth ok -> replacing previous connection");
-  dropCurrentClient();
   ns2Neutral("replaced by authenticated connection");
+  dropCurrentClient();
   gCurrentClient  = gPendingClient;   // may already be closed by the peer: read out next pass
   gClientOpen     = true;
+  gMacroLoadAborted = false;          // ns2: the abort belonged to the previous connection
   gPendingClient  = WiFiClient();   // drop our reference so a later stop() cannot hit it
   gPendingLineBuffer = "";
   gPendingOpen    = false;
@@ -2263,11 +2320,12 @@ void processWifiClientTask() {
   } else if (newClient) {
     if (gClientOpen) {
       Serial.println("[TCP] new app connection -> dropping previous one");
-      dropCurrentClient();
       ns2Neutral("replaced by new connection");
+      dropCurrentClient();
     }
     gCurrentClient  = newClient;
     gClientOpen     = true;
+    gMacroLoadAborted = false;          // ns2: the abort belonged to the previous connection
     gCurrentClient.setNoDelay(true);
     gWifiLineBuffer = "";
     gLastRxMs       = millis();
@@ -2281,7 +2339,8 @@ void processWifiClientTask() {
   // ns2: read the lines even after the peer's FIN (connected() is 0 in CLOSE_WAIT although
   // data is still unread), then treat the connection as disconnected exactly once
   if (gClientOpen) {
-    while (gCurrentClient.available()) {
+    int budget = TCP_READ_BUDGET;   // ns2: give the loop back after this many bytes
+    while (budget-- > 0 && gCurrentClient.available()) {
       char c = gCurrentClient.read();
       if (c == '\n') {
         String line = gWifiLineBuffer;
@@ -2299,14 +2358,16 @@ void processWifiClientTask() {
             }
             gCurrentClient.println("ERR auth");
             Serial.println("[TCP] auth failed -> closing");
-            dropCurrentClient();
             ns2Neutral("auth failed");
+            dropCurrentClient();
             return;
           }
           if (line.equalsIgnoreCase("PING")) {
             gCurrentClient.println("PONG");
           } else if (line.startsWith("AUTH ")) {
             gCurrentClient.println("OK AUTH");   // ns2: already authed; never log the value
+          } else if (macroAbortDiscards(line)) {
+            // ns2: a step line of a MACRO LOAD cut short by ns2Neutral; not executed
           } else {
             Serial.print("CMD: ");
             Serial.println(line);
@@ -2314,12 +2375,21 @@ void processWifiClientTask() {
           }
         }
       } else if (c != '\r') {
-        if (gWifiLineBuffer.length() < 256) gWifiLineBuffer += c;
+        if (gWifiLineBuffer.length() < TCP_LINE_MAX) {
+          gWifiLineBuffer += c;
+        } else if (!gClientAuthed) {   // ns2: no AUTH line this long
+          gCurrentClient.println("ERR line too long");
+          Serial.println("[TCP] line too long before auth -> closing");
+          ns2Neutral("line too long");
+          dropCurrentClient();
+          return;
+        }
       }
       yield();
     }
 
-    if (!gCurrentClient.connected()) {
+    // ns2: unread data left by the read budget is read next pass before calling it closed
+    if (!gCurrentClient.available() && !gCurrentClient.connected()) {
       Serial.println("[TCP] app disconnected");
       dropCurrentClient();
       ns2Neutral("tcp disconnected");
@@ -2328,7 +2398,7 @@ void processWifiClientTask() {
 
     // ns2: the Mac went quiet -> let go of everything (once per silence)
     if (gLinkConfig.hbMs > 0 && !gHbNeutralDone &&
-        (int32_t)(millis() - gLastRxMs) > (int32_t)gLinkConfig.hbMs) {
+        (uint32_t)(millis() - gLastRxMs) > gLinkConfig.hbMs) {
       ns2Neutral("heartbeat timeout");
       gHbNeutralDone = true;
     }
